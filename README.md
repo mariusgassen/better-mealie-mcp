@@ -3,13 +3,12 @@
 # 🍲 Better Mealie MCP
 
 <p>
-  <img src="https://img.shields.io/badge/tools-264-blue" alt="264 tools">
+  <img src="https://img.shields.io/badge/tools-294-blue" alt="294 tools">
   <a href="https://github.com/jlowin/fastmcp"><img src="https://img.shields.io/badge/Built%20with-FastMCP-purple" alt="Built with FastMCP"></a>
   <img src="https://img.shields.io/badge/python-3.14%2B-blue" alt="Python 3.14+">
-  <img src="https://img.shields.io/badge/Mealie-v3.26.0-brightgreen" alt="Mealie v3.26.0">
+  <img src="https://img.shields.io/badge/Mealie-v3.30.0-brightgreen" alt="Mealie v3.30.0">
 </p>
 <p>
-  <a href="https://github.com/djwmarcx/better-mealie-mcp/actions/workflows/pages.yml"><img src="https://img.shields.io/github/actions/workflow/status/djwmarcx/better-mealie-mcp/pages.yml?branch=main&label=setup%20wizard" alt="Setup wizard deploy"></a>
   <a href="https://github.com/djwmarcx/better-mealie-mcp/actions/workflows/update-spec.yml"><img src="https://img.shields.io/github/actions/workflow/status/djwmarcx/better-mealie-mcp/update-spec.yml?label=spec%20sync" alt="Spec sync"></a>
   <a href="https://github.com/djwmarcx/better-mealie-mcp/releases"><img src="https://img.shields.io/github/v/release/djwmarcx/better-mealie-mcp?sort=semver&label=release" alt="Latest release"></a>
   <a href="https://github.com/djwmarcx/better-mealie-mcp/blob/main/.github/renovate.json5"><img src="https://img.shields.io/badge/Renovate-enabled-brightgreen?logo=renovatebot&logoColor=white" alt="Renovate enabled"></a>
@@ -100,6 +99,7 @@ Auth (set in `.env` or the environment):
 | `MEALIE_TIMEOUT` | Per-request timeout, seconds (default 60) |
 | `MEALIE_VERIFY_SSL` | Verify TLS cert; `false` to accept self-signed (default true) |
 | `MCP_SERVER_NAME` | MCP name advertised to clients (default `Mealie`) |
+| `MCP_HEALTH_TIMEOUT` | Timeout for the Mealie probe behind `GET /health`, seconds (default 5) |
 | `MCP_AUTH_MODE` | HTTP endpoint auth: `none` *(default)* \| `key` \| `oidc` \| `both` (= OIDC token or API key). No effect in stdio mode |
 | `MCP_AUTH_TOKEN` | API key for `key`/`both`: reject every request to `/mcp` without `Authorization: Bearer <token>` |
 | `MCP_PUBLIC_BASE_URL` | Public HTTPS URL (clients' view) needed by `oidc`/`both` for discovery metadata |
@@ -154,6 +154,12 @@ fastmcp run fastmcp-http.json        # via FastMCP project config (http)
 In `--http` mode the bind address comes from `MCP_HOST` (default `127.0.0.1`;
 the Docker image sets `0.0.0.0` so `-p` port mapping works).
 
+**Health check:** in `--http` mode `GET /health` (no auth, even with
+`MCP_AUTH_MODE` set) returns `200 {"status":"ok",...}` when Mealie is reachable
+and `503 {"status":"unhealthy",...}` otherwise — usable for Docker/Coolify/k8s
+probes, e.g. `docker run ... --http 8000` with
+`HEALTHCHECK CMD python -c "import urllib.request as u;u.urlopen('http://localhost:8000/health')"`.
+
 **HTTP auth:** `MCP_AUTH_MODE` picks the mechanism (default `none`, no effect on
 stdio):
 
@@ -206,7 +212,7 @@ scripts/tools that can't run the connector flow).
 ```bash
 docker run -d --name mealie -p 9925:9000 \
   -e ALLOW_SIGNUP=true -e BASE_URL=http://localhost:9925 -e TZ=UTC \
-  ghcr.io/mealie-recipes/mealie:latest
+  ghcr.io/mariusgassen/mealie:latest
 ```
 
 Default admin login: `changeme@example.com` / `MyPassword`.
@@ -230,22 +236,26 @@ bumps and the release/image tag gains a `-r<n>` suffix — e.g. `v3.20.1-r2`
 (`-r1` is the base and carries no suffix). A new Mealie version resets the
 counter. `:latest` always points at the newest build.
 
-`openapi.json` is a vendored copy of Mealie's spec. The
+`openapi.json` is a vendored copy of the spec of the Mealie fork
+([`mariusgassen/mealie`](https://github.com/mariusgassen/mealie)), so fork-only
+endpoints such as the AI prompt overrides and request log are included. The
 [`update-spec`](.github/workflows/update-spec.yml) workflow runs daily and
-**auto-tracks the latest stable Mealie release** (`mealie:latest`): it boots that
-image, reads its real version from `/api/app/about`
-([`MEALIE_VERSION`](./MEALIE_VERSION)), pulls `/openapi.json`, regenerates
-[TOOLS.md](./TOOLS.md) + counts, and — **only when the spec actually changed** —
-bumps the version and **opens a pull request** (main is protected, so every
-change lands via PR). When that PR merges,
+**auto-tracks the fork's published image** (`ghcr.io/mariusgassen/mealie:latest`,
+rebuilt on every push to `mealie-next`): it boots that image, reads the Mealie
+version from the fork's `pyproject.toml` (the image itself only reports
+`nightly`) into [`MEALIE_VERSION`](./MEALIE_VERSION), pulls `/openapi.json`,
+regenerates [TOOLS.md](./TOOLS.md) + counts, and — **only when the spec actually
+changed** — bumps the version (or, if the Mealie version is unchanged, the
+[`REVISION`](./REVISION)) and **opens a pull request** (main is protected, so
+every change lands via PR). When that PR merges,
 [`release-on-spec`](.github/workflows/release-on-spec.yml) cuts a
 [release](https://github.com/djwmarcx/better-mealie-mcp/releases) (spec attached,
 notes listing added/removed tools). Volatile server-clock defaults are stripped
 so an unchanged run is a true no-op.
 
-To freeze on one release instead of tracking latest, set `MEALIE_TAG_DEFAULT` in
-the workflow to a specific tag (e.g. `v3.20.1`), or run it manually with a
-`mealie_tag` input (`latest`, `nightly`, or any tag).
+To freeze on one build instead of tracking latest, set `MEALIE_TAG_DEFAULT` in
+the workflow to a specific tag, or run it manually with a `mealie_tag` input
+(`latest`, `nightly`, or any tag the fork publishes).
 - A few endpoints (`list_auth_oauth*`) return 500 unless OIDC is configured on
   the Mealie side — that's Mealie behavior, not the server.
 

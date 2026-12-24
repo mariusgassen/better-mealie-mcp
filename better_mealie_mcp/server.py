@@ -11,6 +11,8 @@ Optional knobs:
   MEALIE_TIMEOUT      per-request timeout, seconds (default 60)
   MEALIE_VERIFY_SSL   verify TLS cert; "false" to accept self-signed (default true)
   MCP_SERVER_NAME     MCP server name advertised to clients (default "Better Mealie MCP")
+  MCP_HEALTH_TIMEOUT  timeout for the Mealie probe behind GET /health, seconds
+                      (default 5)
   MCP_HOST            bind address in --http mode (default 127.0.0.1; the Docker
                       image sets 0.0.0.0)
   MCP_AUTH_MODE       HTTP auth: "none" (default) | "key" | "oidc" |
@@ -28,11 +30,13 @@ Optional knobs:
 Run:
   uv run better-mealie-mcp              # stdio, from a source checkout
   uv run better-mealie-mcp --http 8000  # streamable-http on port 8000
+                                        # (health check: GET /health)
   docker run -i --rm ghcr.io/djwmarcx/better-mealie-mcp   # stdio, from GHCR
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -43,6 +47,8 @@ import httpx
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.providers.openapi import MCPType, RouteMap
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from .auth import build_auth
 from .naming import build_names, normalize, slim
@@ -116,6 +122,37 @@ MEALIE_VERSION = (
 )
 
 
+# Content types a tool can hand back as text; everything else (recipe images, exports, ...) is
+# binary and would fail to decode as UTF-8.
+_TEXTUAL = ("text/", "json", "xml", "javascript", "x-www-form-urlencoded")
+
+
+class _BinaryAsJSON(httpx.AsyncBaseTransport):
+    """Hands binary responses to the tools as JSON: {"contentType": ..., "base64": ...}.
+
+    Tools decode every response as JSON or text, so an image endpoint such as
+    /api/media/recipes/{id}/images/{file} otherwise fails with a UnicodeDecodeError.
+    """
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._inner.handle_async_request(request)
+        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not (200 <= response.status_code < 300) or not content_type or any(t in content_type for t in _TEXTUAL):
+            return response
+        body = await response.aread()
+        await response.aclose()
+        payload = json.dumps({"contentType": content_type, "base64": base64.b64encode(body).decode("ascii")})
+        headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-type", "content-length", "content-encoding")}
+        headers["content-type"] = "application/json"
+        return httpx.Response(response.status_code, headers=headers, content=payload.encode(), request=request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 def _get_token() -> str:
     """Return a bearer token: use API token if given, else login."""
     if API_TOKEN:
@@ -147,7 +184,7 @@ def build_server() -> FastMCP:
         base_url=BASE_URL,
         headers={"Authorization": f"Bearer {token}"},
         timeout=TIMEOUT,
-        verify=VERIFY_SSL,
+        transport=_BinaryAsJSON(httpx.AsyncHTTPTransport(verify=VERIFY_SSL)),
     )
 
     return FastMCP.from_openapi(
@@ -171,6 +208,26 @@ def build_server() -> FastMCP:
 
 
 mcp = build_server()
+
+HEALTH_TIMEOUT = float(os.environ.get("MCP_HEALTH_TIMEOUT", "5"))
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(_request: Request) -> JSONResponse:
+    """Health check (HTTP mode, unauthenticated): 200 if Mealie is reachable, else 503.
+
+    Probes Mealie's public /api/app/about, so it also reports the live Mealie version.
+    """
+    body: dict = {"mcp_version": MEALIE_VERSION, "mealie_url": BASE_URL}
+    try:
+        async with httpx.AsyncClient(timeout=HEALTH_TIMEOUT, verify=VERIFY_SSL) as c:
+            resp = await c.get(f"{BASE_URL}/api/app/about")
+        resp.raise_for_status()
+        body.update(status="ok", mealie="up", mealie_live_version=resp.json().get("version"))
+        return JSONResponse(body)
+    except Exception as exc:  # noqa: BLE001 - any failure means unhealthy
+        body.update(status="unhealthy", mealie="down", error=type(exc).__name__)
+        return JSONResponse(body, status_code=503)
 
 
 def main() -> None:
