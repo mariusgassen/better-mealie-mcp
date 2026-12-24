@@ -21,6 +21,7 @@ metadata routes ("oidc").
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import secrets
 import time
@@ -34,6 +35,15 @@ from fastmcp.server.auth import (
     RemoteAuthProvider,
     TokenVerifier,
 )
+from joserfc import jwt
+from joserfc.errors import InvalidKeyIdError
+from joserfc.jwk import KeySet, RSAKey
+
+logger = logging.getLogger(__name__)
+
+# Fixed allow-list: never derived from the token header, so neither "none" nor
+# an HS256 token signed with the public key can pass.
+ALGORITHMS = ["RS256"]
 
 
 class BearerTokenAuth(AuthProvider):
@@ -50,7 +60,7 @@ class BearerTokenAuth(AuthProvider):
         self.token = token
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if not secrets.compare_digest(token, self.token):
+        if not secrets.compare_digest(token.encode(), self.token.encode()):
             return None
         return AccessToken(
             token=token,
@@ -64,10 +74,10 @@ class OIDCTokenVerifier(TokenVerifier):
     """Validate access tokens issued by an external OIDC / OAuth 2.0 server.
 
     Fetches the issuer's OIDC discovery document to locate its JWKS, then
-    validates the signature (RS256) plus ``exp`` / ``iss`` / ``aud`` / scopes
-    of every access token — the server accepts **only** tokens the issuer
-    actually issued, so access is tied to that identity provider's users, not
-    anyone who can reach the endpoint.
+    validates the signature (RS256) plus ``exp`` / ``nbf`` / ``iat`` / ``iss`` /
+    ``aud`` / scopes of every access token — the server accepts **only** tokens
+    the issuer actually issued for this server, so access is tied to that
+    identity provider's users, not anyone who can reach the endpoint.
 
     Keys are cached with a short TTL and refreshed automatically on an unknown
     ``kid`` (key rotation). No network I/O happens until the first request is
@@ -76,12 +86,15 @@ class OIDCTokenVerifier(TokenVerifier):
     """
 
     CACHE_TTL = 300.0  # seconds between OIDC discovery / JWKS refreshes
+    REFRESH_COOLDOWN = 10.0  # minimum seconds between two refresh attempts
+    MAX_STALE = 3600.0  # how long known keys outlive an unreachable issuer
+    CLOCK_SKEW = 15  # tolerated seconds for `nbf` / `iat` in the future
 
     def __init__(
         self,
         issuer: str,
+        audience: str,
         discovery_url: str | None = None,
-        audience: str | None = None,
         required_scopes: list[str] | None = None,
     ) -> None:
         super().__init__(required_scopes=required_scopes)
@@ -92,53 +105,53 @@ class OIDCTokenVerifier(TokenVerifier):
         self.audience = audience
         self.required_scopes = required_scopes or []
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
-        self._keyset: Any = None
-        self._fetched_at: float = 0
+        self._keyset: KeySet | None = None
+        self._fetched_at: float | None = None
+        self._attempted_at: float | None = None
         self._lock = asyncio.Lock()
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
             return await self._verify(token)
-        except Exception:
-            # A dangling issuer failure must never crash the request handler.
+        except Exception as exc:  # noqa: BLE001 - any failure means "not authenticated"
+            # The exception type only: messages may quote parts of the token.
+            logger.debug("OIDC token rejected: %s", type(exc).__name__)
             return None
 
     async def _verify(self, token: str) -> AccessToken | None:
-        from joserfc import jwt
-
         await self._load_keys()
+        if self._keyset is None:
+            return None
         try:
-            decoded = jwt.decode(token, self._keyset, algorithms=["RS256"])
-        except Exception:
-            if self._keyset is None:
-                return None
-            # Unknown `kid` — likely key rotation behind the TTL. Refresh once
-            # and give the token a single retry.
+            decoded = jwt.decode(token, self._keyset, algorithms=ALGORITHMS)
+        except InvalidKeyIdError:
+            # Unknown `kid` — likely key rotation behind the TTL. Refresh and
+            # retry once. Any other failure (garbage, bad signature, wrong
+            # algorithm) is final and must not cause traffic to the issuer.
             await self._load_keys(force=True)
             if self._keyset is None:
                 return None
-            try:
-                decoded = jwt.decode(token, self._keyset, algorithms=["RS256"])
-            except Exception:
-                return None
+            decoded = jwt.decode(token, self._keyset, algorithms=ALGORITHMS)
 
         now = time.time()
         payload = dict(decoded.claims)
+        # `exp` is mandatory: a token without one would be valid forever.
         exp = payload.get("exp")
-        if isinstance(exp, (int, float)) and exp < now - 15:
+        if not _is_number(exp) or not exp > now:
             return None
-        iat = payload.get("iat")
-        if isinstance(iat, (int, float)) and iat > now + 15:
-            return None
+        for claim in ("nbf", "iat"):
+            value = payload.get(claim)
+            if value is not None and not (
+                _is_number(value) and value <= now + self.CLOCK_SKEW
+            ):
+                return None
         if str(payload.get("iss", "")).rstrip("/") != self.issuer:
             return None
         aud = payload.get("aud")
-        if self.audience:
-            actual = {aud} if isinstance(aud, str) else set(aud or [])
-            if self.audience not in actual:
-                return None
-        scopes = str(payload.get("scope", "")).split()
-        if self.required_scopes and not all(s in scopes for s in self.required_scopes):
+        if self.audience not in ([aud] if isinstance(aud, str) else aud or []):
+            return None
+        scopes = _token_scopes(payload)
+        if not set(self.required_scopes) <= set(scopes):
             return None
 
         return AccessToken(
@@ -146,32 +159,75 @@ class OIDCTokenVerifier(TokenVerifier):
             client_id=str(aud) if isinstance(aud, str) else "",
             subject=str(payload.get("sub", "")),
             scopes=scopes,
+            expires_at=int(exp),
             claims=payload,
         )
 
     async def _load_keys(self, force: bool = False) -> None:
+        """Refresh the JWKS when it is due, or on ``force`` (unknown ``kid``).
+
+        Attempts are at least ``REFRESH_COOLDOWN`` apart, successful or not, so
+        unauthenticated requests cannot be used to flood the issuer. If a
+        refresh fails, known keys stay usable for up to ``MAX_STALE``.
+        """
         async with self._lock:
-            if force or self._keyset is None or time.monotonic() - self._fetched_at > self.CACHE_TTL:
-                await self._fetch_jwks()
+            now = time.monotonic()
+            age = None if self._fetched_at is None else now - self._fetched_at
+            if not force and age is not None and age <= self.CACHE_TTL:
+                return
+            if (
+                self._attempted_at is None
+                or now - self._attempted_at >= self.REFRESH_COOLDOWN
+            ):
+                self._attempted_at = now
+                try:
+                    await self._fetch_jwks()
+                    return
+                except Exception as exc:  # noqa: BLE001 - issuer down or misconfigured
+                    logger.warning(
+                        "Could not refresh OIDC signing keys via %s: %s",
+                        self.discovery_url,
+                        type(exc).__name__,
+                    )
+            if age is not None and age > self.MAX_STALE:
+                self._keyset = None
 
     async def _fetch_jwks(self) -> None:
-        from joserfc.jwk import KeySet, RSAKey
-
         doc = (await self._client.get(self.discovery_url)).raise_for_status().json()
-        jwks_uri = doc.get("jwks_uri")
+        jwks = (await self._client.get(doc["jwks_uri"])).raise_for_status().json()
         keys: list[RSAKey] = []
-        if jwks_uri:
-            jwks = (await self._client.get(jwks_uri)).raise_for_status().json()
-            for jwk in jwks.get("keys", []):
-                try:
-                    keys.append(RSAKey.import_key(jwk))
-                except Exception:
-                    continue  # skip unusable entries; keep what we can import
+        for jwk in jwks["keys"]:
+            if jwk.get("use", "sig") != "sig":
+                continue  # encryption keys must not verify signatures
+            try:
+                keys.append(RSAKey.import_key(jwk))
+            except Exception as exc:  # noqa: BLE001 - keep what we can import
+                logger.debug("Skipping unusable JWKS entry: %s", type(exc).__name__)
+        if not keys:
+            logger.warning("%s lists no usable RSA signing key", doc["jwks_uri"])
         self._keyset = KeySet(keys) if keys else None
         self._fetched_at = time.monotonic()
 
 
-def _oidc_provider(public_url: str) -> AuthProvider:
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _token_scopes(payload: dict[str, Any]) -> list[str]:
+    """Scopes from ``scope`` (RFC 9068) or ``scp`` (Entra ID), string or list."""
+    raw = payload.get("scope") or payload.get("scp") or []
+    return raw.split() if isinstance(raw, str) else [str(s) for s in raw]
+
+
+def _require(name: str, mode: str) -> str:
+    """Read a variable the selected mode cannot work without, or exit."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"MCP_AUTH_MODE={mode!r} requires {name}.")
+    return value
+
+
+def _oidc_provider(mode: str) -> AuthProvider:
     """Build an OIDC-backed resource server (RFC 9728).
 
     The server validates tokens issued by an external OIDC / OAuth 2.0 issuer
@@ -179,22 +235,20 @@ def _oidc_provider(public_url: str) -> AuthProvider:
     MCP clients discover the issuer from ``/.well-known/oauth-protected-resource``
     and run the real login there — no auto-approval.
 
-    Env: ``MCP_AUTH_ISSUER`` (required), ``MCP_AUTH_AUDIENCE`` and
-    ``MCP_AUTH_SCOPES`` (optional), ``MCP_AUTH_DISCOVERY_URL`` (optional).
+    Env: ``MCP_AUTH_ISSUER`` and ``MCP_AUTH_AUDIENCE`` (required),
+    ``MCP_AUTH_SCOPES`` and ``MCP_AUTH_DISCOVERY_URL`` (optional).
     """
-    issuer = os.environ.get("MCP_AUTH_ISSUER")
-    if not issuer:
-        raise SystemExit("MCP_AUTH_MODE='oidc' requires MCP_AUTH_ISSUER.")
-    scopes = [
-        s.strip()
-        for s in os.environ.get("MCP_AUTH_SCOPES", "").split(",")
-        if s.strip()
-    ]
+    public_url = _require("MCP_PUBLIC_BASE_URL", mode)
+    issuer = _require("MCP_AUTH_ISSUER", mode)
+    # Without it, a token the issuer minted for any *other* application would
+    # be accepted here; the MCP spec requires servers to validate the audience.
+    audience = _require("MCP_AUTH_AUDIENCE", mode)
+    scopes = os.environ.get("MCP_AUTH_SCOPES", "").replace(",", " ").split()
     return RemoteAuthProvider(
         token_verifier=OIDCTokenVerifier(
             issuer=issuer,
             discovery_url=os.environ.get("MCP_AUTH_DISCOVERY_URL") or None,
-            audience=os.environ.get("MCP_AUTH_AUDIENCE") or None,
+            audience=audience,
             required_scopes=scopes or None,
         ),
         authorization_servers=[issuer],
@@ -205,7 +259,8 @@ def _oidc_provider(public_url: str) -> AuthProvider:
 def build_auth() -> AuthProvider | None:
     """Build the HTTP auth provider from the environment.
 
-    ``MCP_AUTH_MODE`` selects the mechanism (default ``none``):
+    ``MCP_AUTH_MODE`` selects the mechanism (default: ``key`` if
+    ``MCP_AUTH_TOKEN`` is set, else ``none``):
 
     - ``none``  — no auth; open endpoint for trusted/local setups
     - ``key``   — require ``MCP_AUTH_TOKEN`` as ``Authorization: Bearer <token>``
@@ -214,30 +269,30 @@ def build_auth() -> AuthProvider | None:
     - ``both``  — accept an OIDC token *or* ``MCP_AUTH_TOKEN``
 
     ``oidc`` / ``both`` need ``MCP_PUBLIC_BASE_URL`` so discovery metadata
-    resolves correctly, and ``MCP_AUTH_ISSUER``; ``key`` / ``both`` need
-    ``MCP_AUTH_TOKEN``.
+    resolves correctly, ``MCP_AUTH_ISSUER`` and ``MCP_AUTH_AUDIENCE``;
+    ``key`` / ``both`` need ``MCP_AUTH_TOKEN``. Missing or invalid settings
+    abort startup — the endpoint never falls back to being open.
     """
-    mode = os.environ.get("MCP_AUTH_MODE", "none").strip().lower()
-    token = os.environ.get("MCP_AUTH_TOKEN")
-    public_url = os.environ.get("MCP_PUBLIC_BASE_URL")
+    mode = os.environ.get("MCP_AUTH_MODE", "").strip().lower()
+    if not mode:
+        # A configured key without a mode must protect the endpoint, not be
+        # silently ignored.
+        mode = "key" if os.environ.get("MCP_AUTH_TOKEN", "").strip() else "none"
+    if mode == "authentik":  # name of the "oidc" mode in earlier releases
+        mode = "oidc"
 
-    if mode in ("none", "off", ""):
+    if mode in ("none", "off"):
         return None
     if mode == "key":
-        return BearerTokenAuth(token) if token else None
-    if mode in ("oidc", "both"):
-        if not public_url:
-            raise SystemExit(f"MCP_AUTH_MODE={mode!r} requires MCP_PUBLIC_BASE_URL.")
-        server = _oidc_provider(public_url)
-        if mode == "oidc":
-            return server
-        if not token:
-            raise SystemExit("MCP_AUTH_MODE='both' requires MCP_AUTH_TOKEN.")
+        return BearerTokenAuth(_require("MCP_AUTH_TOKEN", mode))
+    if mode == "oidc":
+        return _oidc_provider(mode)
+    if mode == "both":
         # The OIDC verifier still enforces scopes on real tokens; the API key
         # is exempt from the scope gate, so the outer middleware gets none.
         return MultiAuth(
-            server=server,
-            verifiers=[BearerTokenAuth(token)],
+            server=_oidc_provider(mode),
+            verifiers=[BearerTokenAuth(_require("MCP_AUTH_TOKEN", mode))],
             required_scopes=[],
         )
     raise SystemExit(

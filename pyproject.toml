@@ -38,3 +38,8 @@ packages = ["better_mealie_mcp"]
 [tool.hatch.build.targets.wheel.force-include]
 "openapi.json" = "better_mealie_mcp/openapi.json"
 "MEALIE_VERSION" = "better_mealie_mcp/MEALIE_VERSION"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

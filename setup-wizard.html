@@ -432,7 +432,7 @@
         </div>
 
         <div class="row" id="apiKeyRow" hidden>
-          <label for="apikey">API key <span class="sub">— optional; requests to <code style="font-family:var(--mono)">/mcp</code> must send <code style="font-family:var(--mono)">Authorization: Bearer &lt;key&gt;</code> (401 otherwise)</span></label>
+          <label for="apikey">API key <span class="sub">— requests to <code style="font-family:var(--mono)">/mcp</code> must send <code style="font-family:var(--mono)">Authorization: Bearer &lt;key&gt;</code> (401 otherwise)</span></label>
           <div class="field">
             <input id="apikey" type="password" spellcheck="false" placeholder="use a fresh random string (openssl rand -hex 32)" autocomplete="off">
             <button type="button" class="ghost" id="revApiKey">Show</button>
@@ -449,8 +449,8 @@
           <input id="issuer" type="text" spellcheck="false" placeholder="https://auth.example/application/o/mealie/" autocomplete="off">
         </div>
         <div class="row" id="audRow" hidden>
-          <label for="audience">Audience <span class="sub">— optional; require this value in the token's <code style="font-family:var(--mono)">aud</code> (usually the OIDC client id)</span></label>
-          <input id="audience" type="text" spellcheck="false" placeholder="leave empty to skip audience check" autocomplete="off">
+          <label for="audience">Audience <span class="sub">— required value of the token's <code style="font-family:var(--mono)">aud</code> (usually the OIDC client id)</span></label>
+          <input id="audience" type="text" spellcheck="false" placeholder="client id" autocomplete="off">
         </div>
 
         <div class="row">
@@ -765,22 +765,17 @@
     else { p.push(["MEALIE_USERNAME", state.user || "changeme@example.com"]); p.push(["MEALIE_PASSWORD", state.pass || "MyPassword"]); }
     if (state.tags.length) p.push(["MEALIE_INCLUDE_TAGS", state.tags.join(",")]);
     // HTTP auth: only meaningful over HTTP; stdio ignores these, so keep the
-    // env clean. Emit MCP_AUTH_MODE only when it changes the server default.
+    // env clean. "none" is the server default without a key.
     if (state.transport === "http" && state.mcpauth !== "none") {
-      if (state.mcpauth === "oidc" || state.mcpauth === "both") {
-        if (state.puburl && state.issuer) {
-          p.push(["MCP_AUTH_MODE", state.mcpauth]);
-          p.push(["MCP_PUBLIC_BASE_URL", state.puburl]);
-          p.push(["MCP_AUTH_ISSUER", state.issuer]);
-          if (state.audience) p.push(["MCP_AUTH_AUDIENCE", state.audience]);
-          if (state.mcpauth === "both" && state.apikey) p.push(["MCP_AUTH_TOKEN", state.apikey]);
-        }
-      } else if (state.mcpauth === "key") {
-        if (state.apikey) {
-          p.push(["MCP_AUTH_MODE", "key"]);
-          p.push(["MCP_AUTH_TOKEN", state.apikey]);
-        }
+      // Always emit the chosen mode: with a value still missing the server then
+      // refuses to start instead of silently running without auth.
+      p.push(["MCP_AUTH_MODE", state.mcpauth]);
+      if (state.mcpauth !== "key") {
+        if (state.puburl) p.push(["MCP_PUBLIC_BASE_URL", state.puburl]);
+        if (state.issuer) p.push(["MCP_AUTH_ISSUER", state.issuer]);
+        if (state.audience) p.push(["MCP_AUTH_AUDIENCE", state.audience]);
       }
+      if (state.mcpauth !== "oidc" && state.apikey) p.push(["MCP_AUTH_TOKEN", state.apikey]);
     }
     // Lean is the server default → only emit vars for the other two modes.
     if (state.ctx === "leanest") p.push(["MEALIE_SLIM_AGGRESSIVE", "true"]);

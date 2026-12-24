@@ -13,8 +13,8 @@ How it fits together:
   to the server.
 - The server discovers your Authentik automatically from
   `MCP_AUTH_ISSUER/.well-known/openid-configuration`, fetches Authentik's
-  `jwks_uri`, and verifies the token's RS256 signature, expiry, `iss`, and
-  (optionally) `aud` and scopes.
+  `jwks_uri`, and verifies the token's RS256 signature, expiry, `iss`, `aud`
+  and (optionally) scopes.
 
 Prerequisites:
 
@@ -91,7 +91,8 @@ On the **Configure OAuth2/OpenID Provider** page, set:
 2. Read the **Client ID** (link/copy it).
 3. Click **Reveal**/**Copy** next to the **Client Secret** (it is shown once;
    treat it like a password).
-4. Keep both — they go into your **AI tool**, not into the MCP server.
+4. Keep both — they go into your **AI tool**. The MCP server only needs the
+   Client ID (as `MCP_AUTH_AUDIENCE`), never the secret.
 
 ### A5. Note the issuer URL
 
@@ -128,14 +129,14 @@ MEALIE_API_TOKEN=<a Mealie API token>
 MCP_AUTH_MODE=oidc
 MCP_PUBLIC_BASE_URL=https://mcp.example.com      # how clients reach YOU
 MCP_AUTH_ISSUER=https://auth.example.com/application/o/mealie/
+MCP_AUTH_AUDIENCE=<Client ID from A4>            # must match the token's "aud"
 
 # Optional hardening (see README):
-# MCP_AUTH_AUDIENCE=<provider client id>   # require the token's "aud"
 # MCP_AUTH_SCOPES=openid,profile           # require these scopes
 ```
 
-- `MCP_AUTH_AUDIENCE`: set it only if you confirmed the `aud` value your AI
-  tool's token actually carries. Wrong value ⇒ every request `401`.
+- `MCP_AUTH_AUDIENCE`: required. Authentik puts the provider's **Client ID** into
+  `aud`. Wrong value ⇒ every request `401`.
 - `MCP_AUTH_SCOPES`: leave unset unless you need it; if set, the tool must
   request those scopes.
 
@@ -163,6 +164,9 @@ curl https://mcp.example.com/.well-known/oauth-protected-resource/mcp
 curl -i https://mcp.example.com/mcp   # -> 401
 ```
 
+If the first command returns another app's page, your reverse proxy forwards only
+`/mcp` to this server. Route `/.well-known/oauth-protected-resource/mcp` to it too.
+
 ---
 
 ## Part C — Configure the AI tool
@@ -186,8 +190,7 @@ curl -i https://mcp.example.com/mcp   # -> 401
   - `alg` is `RS256` — if it's `HS256`, the provider has **no signing key
     selected** (see A3).
   - `iss` equals `MCP_AUTH_ISSUER` exactly (only a trailing `/` is ignored).
-  - `aud` contains your `MCP_AUTH_AUDIENCE`, **if** you set it — otherwise
-    remove the var.
+  - `aud` contains your `MCP_AUTH_AUDIENCE` (the provider's Client ID).
 - **`401` with `MCP_AUTH_SCOPES` set**: the tool didn't request those scopes.
   Remove the restriction or request the scopes.
 - **Token expires quickly**: Authentik's default access-token lifetime is
